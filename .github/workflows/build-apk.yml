@@ -1,0 +1,123 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: 'Unique Build ID'
+        required: true
+      build_mode:
+        description: 'url or zip'
+        required: true
+        default: 'url'
+      app_name:
+        description: 'Application Name'
+        required: true
+      package_id:
+        description: 'Android Package ID (e.g., com.demo.app)'
+        required: true
+      target_url:
+        description: 'Website URL for URL-to-APK mode'
+        required: false
+        default: ''
+      icon_url:
+        description: 'Direct PNG Icon URL'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Prepare Capacitor config and icon
+        env:
+          BUILD_MODE: ${{ inputs.build_mode }}
+          APP_NAME: ${{ inputs.app_name }}
+          PACKAGE_ID: ${{ inputs.package_id }}
+          TARGET_URL: ${{ inputs.target_url }}
+          ICON_URL: ${{ inputs.icon_url }}
+        run: node scripts/prepare-build.js
+
+      - name: Generate Android project and icons
+        run: |
+          npx cap add android
+          npx capacitor-assets generate --android
+          npx cap sync android
+
+      - name: Compile Release APK (Unsigned)
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Align and Sign Release APK
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 --decode > release.keystore
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+
+          "$BUILD_TOOLS/zipalign" -v -p 4 \
+            android/app/build/outputs/apk/release/app-release-unsigned.apk \
+            app-aligned.apk
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks release.keystore \
+            --ks-pass env:KEYSTORE_PASS \
+            --ks-key-alias "$KEY_ALIAS" \
+            --key-pass env:KEY_PASS \
+            --out "${BUILD_ID}.apk" \
+            app-aligned.apk
+
+          rm -f release.keystore app-aligned.apk
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          gh release create "build-${BUILD_ID}" "${BUILD_ID}.apk" \
+            --title "APK Build ${BUILD_ID}" \
+            --notes "Generated automatically"
+
+      - name: Notify Website Backend (Webhook)
+        if: always()
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+          JOB_STATUS: ${{ job.status }}
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          if [ -n "$WEBHOOK_URL" ]; then
+            DOWNLOAD_URL="https://github.com/${REPO_NAME}/releases/download/build-${BUILD_ID}/${BUILD_ID}.apk"
+            curl -X POST "$WEBHOOK_URL" \
+              -H "Content-Type: application/json" \
+              -H "x-webhook-secret: $WEBHOOK_SECRET" \
+              -d "{\"buildId\":\"$BUILD_ID\",\"status\":\"$JOB_STATUS\",\"downloadUrl\":\"$DOWNLOAD_URL\"}"
+          fi
